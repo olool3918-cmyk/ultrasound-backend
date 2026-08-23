@@ -1,0 +1,6 @@
+SECURE ULTRASOUND IMAGE WATERMARK
+
+Owner      : mohd
+Technique  : LSB Watermarking
+Visible WM : Yes
+Invisible WM : Yes

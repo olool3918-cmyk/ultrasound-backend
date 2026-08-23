@@ -1,0 +1,16 @@
+=====================================
+ ULTRASOUND IMAGE AUTHENTICATION
+=====================================
+
+Watermark Verified : True
+
+Extracted Data :
+hasn23022005
+
+Tamper Status : Image Modified / Watermark Embedded
+
+Original SHA-256 :
+d16e279223903e67606a19c38a3895741cf984e7bce19088a2799aa11af5a21b
+
+Current SHA-256 :
+7a7ed7cfeab9337e7fd2f88c1ecadd55c33a8b09c72e75d88e4719e9756efcf1
