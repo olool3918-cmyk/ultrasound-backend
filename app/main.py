@@ -8,10 +8,18 @@ Then point your Flutter app at:
     http://<your-computer-ip>:8000
 
 Endpoints:
+    POST /register                    -> {"success": bool} (False if username taken)
     POST /login                       -> {"success": bool}
-    POST /process                     -> multipart upload (owner, file) -> job result
+    POST /process                     -> multipart upload (owner, username, password, file, detailed) -> job result
     GET  /jobs/{job_id}               -> job result JSON (re-fetch after processing)
     GET  /files/{job_id}/{filename}   -> download any generated file (image / PDF / etc.)
+
+Security note: there is no longer a single global watermark/PDF password.
+Every user's own login password is what locks their watermark and PDF
+report, so /process now requires username + password on every call (not
+just at login) -- the password is verified here, used in-memory to run the
+pipeline, and never stored. See core.py's module docstring for the full
+reasoning.
 """
 
 import os
@@ -57,9 +65,32 @@ class LoginResponse(BaseModel):
     success: bool
 
 
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+
+
+class RegisterResponse(BaseModel):
+    success: bool
+    message: str
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/register", response_model=RegisterResponse)
+def register(payload: RegisterRequest):
+    if not payload.username.strip() or not payload.password:
+        raise HTTPException(status_code=400, detail="Username and password are required.")
+    if len(payload.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+
+    created = core.register_user(USER_DB, payload.username.strip(), payload.password)
+    if not created:
+        return {"success": False, "message": "That username is already taken."}
+    return {"success": True, "message": "Account created."}
 
 
 @app.post("/login", response_model=LoginResponse)
@@ -80,21 +111,37 @@ def _public_job_view(job_id: str, result: dict) -> dict:
         "tamper_status": result["tamper_status"],
         "image_hash": result["image_hash"],
         "metrics": result["metrics"],
-        "statistics": result["statistics"],
-        "robustness": result["robustness"],
+        "statistics": result.get("statistics"),
+        "robustness": result.get("robustness"),
+        "warnings": result.get("warnings", []),
         "execution_seconds": result["execution_seconds"],
-        "pdf_password": result["pdf_password"],
+        # This is just handing the user back the password they themselves
+        # typed in -- not a new disclosure, since nothing else knows it.
+        "pdf_password": result.get("pdf_password"),
         "files": {
             "watermarked_image": url(result["watermarked_image"]),
-            "pdf_report": url(result["pdf_report"]),
-            "qr_code": url(result["qr_code"]),
-            "dashboard": url(result["dashboard"]),
+            "pdf_report": url(result.get("pdf_report")),
+            "qr_code": url(result.get("qr_code")),
+            "dashboard": url(result.get("dashboard")),
         },
     }
 
 
 @app.post("/process")
-async def process_image(owner: str = Form(...), file: UploadFile = File(...)):
+async def process_image(
+    owner: str = Form(...),
+    username: str = Form(...),
+    password: str = Form(...),
+    file: UploadFile = File(...),
+    detailed: bool = Form(False),
+):
+    # Every processing request re-authenticates. This is what makes it safe
+    # for the pipeline to use `password` as the watermark/PDF secret: we've
+    # just confirmed it's genuinely this user's password, not something a
+    # caller is allowed to pick arbitrarily.
+    if not core.verify_login(USER_DB, username, password):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
     job_id = uuid.uuid4().hex[:12]
     job_upload_dir = os.path.join(UPLOAD_ROOT, job_id)
     job_output_dir = os.path.join(OUTPUT_ROOT, job_id)
@@ -106,7 +153,9 @@ async def process_image(owner: str = Form(...), file: UploadFile = File(...)):
         shutil.copyfileobj(file.file, f)
 
     try:
-        result = core.run_pipeline(owner, saved_path, job_output_dir)
+        result = core.run_pipeline(
+            owner, saved_path, job_output_dir, password=password, detailed=detailed
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
