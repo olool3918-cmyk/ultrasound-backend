@@ -157,7 +157,7 @@ def generate_qr(owner, hash_value, output_dir):
     data = (
         f"Owner : {owner}\n"
         f"Hash : {hash_value}\n"
-        f"Security : AES + SHA256 + DCT"
+        f"Security : AES + SHA256 + DWT"
     )
     qr = qrcode.make(data)
     qr_path = os.path.join(output_dir, "authentication_qr.png")
@@ -264,110 +264,99 @@ def save_dwt_images(gray_img, output_dir):
 
 
 # ---------------------------------------------------------------------------
-# Watermarking (DCT-based, robust)
+# Watermarking (DWT-based, robust)
 # ---------------------------------------------------------------------------
+# The user's password is only the secret KEY (it decides where the bits are
+# hidden). The hidden text is a fixed marker, so the password itself is never
+# written into the image and can be any length.
 
-BLOCK_SIZE = 8
-COEF_POS1 = (3, 4)     # mid-frequency coefficient pair - not too low (visible
-COEF_POS2 = (4, 3)     # distortion), not too high (destroyed by compression)
-# Embedding strength: higher = more robust, more visible. 25 was NOT reliable
-# in testing -- it failed basic no-attack extraction on some realistic
-# CLAHE+JET images (bit flips from 8-bit quantization noise). 80 is the
-# lowest value that round-tripped cleanly across multiple image sizes/content
-# in testing (at ~33-41 dB PSNR, still visually clean). If you need stronger
-# robustness, raise this further and re-run robustness_test() to check.
-DCT_ALPHA = 80
-DCT_REDUNDANCY = 3     # each bit repeated across this many blocks, majority-voted back
+WM_LEVEL = 3             # DWT level: the watermark lives in the LL3 sub-band
+WM_MARGIN = 70.0         # larger = more robust, but more visible (PSNR drops)
+PAYLOAD_BITS = 256       # fixed payload: 1 length byte + up to 31 characters
+WM_MARKER = "MIW-OK"     # fixed text hidden in the image
 
 
-def _embed_bit_in_block(block, bit, alpha=None):
-    if alpha is None:
-        alpha = DCT_ALPHA
-    dct_block = cv2.dct(block.astype(np.float32))
-    c1, c2 = dct_block[COEF_POS1], dct_block[COEF_POS2]
-    if bit == 1:
-        if c1 - c2 < alpha:
-            diff = alpha - (c1 - c2)
-            c1 += diff / 2
-            c2 -= diff / 2
-    else:
-        if c2 - c1 < alpha:
-            diff = alpha - (c2 - c1)
-            c2 += diff / 2
-            c1 -= diff / 2
-    dct_block[COEF_POS1], dct_block[COEF_POS2] = c1, c2
-    return cv2.idct(dct_block)
+def _seed(key):
+    """Secret key -> repeatable pseudo-random scatter of the bits."""
+    return int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
 
 
-def _extract_bit_from_block(block):
-    dct_block = cv2.dct(block.astype(np.float32))
-    return 1 if dct_block[COEF_POS1] > dct_block[COEF_POS2] else 0
+def _text_to_bits(text):
+    data = text.encode("utf-8")
+    if len(data) > 31:
+        raise ValueError("Watermark text too long (max 31 bytes).")
+    data = (bytes([len(data)]) + data).ljust(PAYLOAD_BITS // 8, b"\x00")
+    return np.unpackbits(np.frombuffer(data, dtype=np.uint8))
 
 
-def add_invisible_watermark(image, secret_text):
-    watermarked = image.copy()
-    channel = watermarked[:, :, 0].astype(np.float32)  # blue channel, same as before
-    h, w = channel.shape
-    h_blocks, w_blocks = h // BLOCK_SIZE, w // BLOCK_SIZE
-    total_blocks = h_blocks * w_blocks
-
-    secret_bytes = secret_text.encode("utf-8")
-    length_bits = [int(b) for b in format(len(secret_bytes), "032b")]
-    data_bits = [int(b) for b in "".join(format(byte, "08b") for byte in secret_bytes)]
-    all_bits = length_bits + data_bits
-
-    capacity = total_blocks // DCT_REDUNDANCY
-    if len(all_bits) > capacity:
-        raise ValueError("Image is too small for watermark at this redundancy level.")
-
-    block_idx = 0
-    for bit in all_bits:
-        for _ in range(DCT_REDUNDANCY):
-            by, bx = divmod(block_idx, w_blocks)
-            y0, x0 = by * BLOCK_SIZE, bx * BLOCK_SIZE
-            block = channel[y0:y0 + BLOCK_SIZE, x0:x0 + BLOCK_SIZE]
-            channel[y0:y0 + BLOCK_SIZE, x0:x0 + BLOCK_SIZE] = _embed_bit_in_block(block, bit)
-            block_idx += 1
-
-    watermarked[:, :, 0] = np.clip(channel, 0, 255).astype(np.uint8)
-    return watermarked
-
-
-def extract_invisible_watermark(image):
-    channel = image[:, :, 0].astype(np.float32)
-    h, w = channel.shape
-    h_blocks, w_blocks = h // BLOCK_SIZE, w // BLOCK_SIZE
-
-    def read_bits(n_bits, start_block=0):
-        bits, block_idx = [], start_block
-        for _ in range(n_bits):
-            votes = []
-            for _ in range(DCT_REDUNDANCY):
-                by, bx = divmod(block_idx, w_blocks)
-                y0, x0 = by * BLOCK_SIZE, bx * BLOCK_SIZE
-                block = channel[y0:y0 + BLOCK_SIZE, x0:x0 + BLOCK_SIZE]
-                votes.append(_extract_bit_from_block(block))
-                block_idx += 1
-            bits.append(1 if sum(votes) > DCT_REDUNDANCY / 2 else 0)
-        return bits, block_idx
-
-    length_bits, next_block = read_bits(32)
-    length = int("".join(map(str, length_bits)), 2)
-    max_len = (h_blocks * w_blocks - 32 * DCT_REDUNDANCY) // (8 * DCT_REDUNDANCY)
-    if length < 0 or length > max_len:
+def _bits_to_text(bits):
+    data = np.packbits(bits.astype(np.uint8)).tobytes()
+    n = data[0]
+    if n > 31:
         raise ValueError("Invalid watermark length.")
+    return data[1:1 + n].decode("utf-8", errors="replace")
 
-    data_bits, _ = read_bits(length * 8, next_block)
-    data = bytearray()
-    for i in range(0, len(data_bits), 8):
-        data.append(int("".join(map(str, data_bits[i:i + 8])), 2))
-    return data.decode("utf-8", errors="replace")
+
+def _pairs(ll):
+    """Split LL coefficients into horizontal neighbour pairs (a, b)."""
+    w_even = (ll.shape[1] // 2) * 2
+    return ll[:, 0:w_even:2], ll[:, 1:w_even:2], w_even
+
+
+def _bit_map(n_pairs, key):
+    """Which payload bit each pair carries (scattered with the secret key)."""
+    if n_pairs < PAYLOAD_BITS * 4:
+        raise ValueError("Image is too small for the DWT watermark.")
+    perm = np.random.RandomState(_seed(key)).permutation(n_pairs)
+    bit_map = np.empty(n_pairs, dtype=np.int64)
+    bit_map[perm] = np.arange(n_pairs) % PAYLOAD_BITS
+    return bit_map
+
+
+def add_invisible_watermark(image, key):
+    """Hide WM_MARKER in the DWT (LL3) coefficients of the luminance channel.
+
+    Each bit is stored in the SIGN of the difference between two neighbouring
+    coefficients (a - b >= +margin means 1, a - b <= -margin means 0), and every
+    bit is repeated many times across the image. `key` is the user's password.
+    """
+    h, w = image.shape[:2]
+    ycc = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    y = ycc[:, :, 0].astype(np.float64)
+
+    coeffs = pywt.wavedec2(y, "haar", level=WM_LEVEL)
+    ll = coeffs[0].copy()
+    a, b, w_even = _pairs(ll)
+
+    bits = _text_to_bits(WM_MARKER)[_bit_map(a.size, key)].reshape(a.shape)
+    d = a - b
+    target = np.where(bits == 1, np.maximum(d, WM_MARGIN), np.minimum(d, -WM_MARGIN))
+    shift = (target - d) / 2.0
+    ll[:, 0:w_even:2] = a + shift
+    ll[:, 1:w_even:2] = b - shift
+
+    coeffs[0] = ll
+    y_new = pywt.waverec2(coeffs, "haar")[:h, :w]
+    ycc[:, :, 0] = np.clip(np.round(y_new), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+
+
+def extract_invisible_watermark(image, key):
+    ycc = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    y = ycc[:, :, 0].astype(np.float64)
+    ll = pywt.wavedec2(y, "haar", level=WM_LEVEL)[0]
+    a, b, _ = _pairs(ll)
+
+    d = (a - b).ravel()
+    total = np.zeros(PAYLOAD_BITS)
+    np.add.at(total, _bit_map(d.size, key), d)      # every repeat votes
+    return _bits_to_text(total > 0)
 
 
 def verify_watermark(image, password):
     try:
-        extracted = extract_invisible_watermark(image)
-        return password in extracted, extracted
+        extracted = extract_invisible_watermark(image, password)
+        return extracted == WM_MARKER, extracted
     except Exception:
         return False, "Extraction Failed"
 
@@ -392,7 +381,7 @@ def save_watermark_information(owner, output_dir):
     with open(info_path, "w", encoding="utf-8") as file:
         file.write("SECURE ULTRASOUND IMAGE WATERMARK\n\n")
         file.write(f"Owner      : {owner}\n")
-        file.write("Technique  : DCT Watermarking\n")
+        file.write("Technique  : DWT Watermarking\n")
         file.write("Visible WM : Yes\n")
         file.write("Invisible WM : Yes\n")
     return info_path
@@ -1161,4 +1150,5 @@ def run_pipeline(name: str, image_path: str, output_dir: str, password: str, det
         warnings.append(f"Database write failed: {exc}")
 
     result["execution_seconds"] = processing_time(start)
-    return result
+    return resultgit add .
+    
