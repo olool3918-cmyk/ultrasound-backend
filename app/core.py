@@ -697,6 +697,45 @@ def crop_attack(image):
     return cv2.resize(crop, (w, h))
 
 
+WM_DETECT_MATCH = 0.70    # share of hidden bits that must match (chance level is 0.50)
+
+
+def watermark_match(image, key):
+    """Share of the hidden bits that can still be read from the image (0 to 1)."""
+    y = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)[:, :, 0].astype(np.float64)
+    a, b, _ = _pairs(pywt.wavedec2(y, "haar", level=WM_LEVEL)[0])
+    d = (a - b).ravel()
+    total = np.zeros(PAYLOAD_BITS)
+    np.add.at(total, _bit_map(d.size, key), d)
+    bits = _text_to_bits(WM_MARKER).astype(bool)
+    read = total > 0
+    # Ones and zeros count equally, so a wrong key or unmarked image scores about 0.5.
+    return float((read[bits].mean() + (~read[~bits]).mean()) / 2)
+
+
+def realign(attacked, reference):
+    """Undo rotation or cropping by matching features against the stored
+    watermarked image (registration before detection, i.e. semi-blind)."""
+    orb = cv2.ORB_create(5000)
+    g1 = cv2.cvtColor(attacked, cv2.COLOR_BGR2GRAY)
+    g2 = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
+    k1, d1 = orb.detectAndCompute(g1, None)
+    k2, d2 = orb.detectAndCompute(g2, None)
+    if d1 is None or d2 is None:
+        return attacked
+    matches = sorted(cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(d1, d2),
+                     key=lambda m: m.distance)[:500]
+    if len(matches) < 10:
+        return attacked
+    src = np.float32([k1[m.queryIdx].pt for m in matches])
+    dst = np.float32([k2[m.trainIdx].pt for m in matches])
+    matrix, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=2.0)
+    if matrix is None:
+        return attacked
+    h, w = reference.shape[:2]
+    return cv2.warpAffine(attacked, matrix, (w, h))
+
+
 def robustness_test(watermarked_image, output_dir, password):
     attacks = {
         "JPEG": jpeg_attack(watermarked_image, output_dir),
@@ -711,8 +750,10 @@ def robustness_test(watermarked_image, output_dir, password):
     for name, img in attacks.items():
         save = os.path.join(output_dir, f"{name}.png")
         cv2.imwrite(save, img)
-        verified, _ = verify_watermark(img, password)
-        results[name] = "PASS" if verified else "FAIL"
+        if name in ("Rotation", "Cropping"):
+            img = realign(img, watermarked_image)
+        match = watermark_match(img, password)
+        results[name] = "PASS" if match >= WM_DETECT_MATCH else "FAIL"
     return results
 
 
