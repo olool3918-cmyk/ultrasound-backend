@@ -355,8 +355,13 @@ def extract_invisible_watermark(image, key):
 
 def verify_watermark(image, password):
     try:
-        extracted = extract_invisible_watermark(image, password)
-        return extracted == WM_MARKER, extracted
+        # Same detection rule as the robustness tests.
+        detected = watermark_match(image, password) >= WM_DETECT_MATCH
+        try:
+            extracted = extract_invisible_watermark(image, password)
+        except ValueError:
+            extracted = "(marker partly unreadable)"
+        return detected, extracted
     except Exception:
         return False, "Extraction Failed"
 
