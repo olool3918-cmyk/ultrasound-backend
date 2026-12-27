@@ -783,18 +783,38 @@ def create_user_database(db_dir):
     cursor = conn.cursor()
     cursor.execute(
         """
-        CREATE TABLE IF NOT EXISTS Users(
+        CREATE TABLE IF NOT EXISTS Patients(
             Username TEXT PRIMARY KEY,
             PasswordSalt TEXT,
             PasswordHash TEXT
         )
         """
     )
-    # Bootstrap admin account, stored hashed like any other user -- never
-    # stored or logged in plaintext.
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Doctors(
+            Username TEXT PRIMARY KEY,
+            PasswordSalt TEXT,
+            PasswordHash TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS Advice(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doctor_username TEXT,
+            patient_username TEXT,
+            advice_text TEXT,
+            created_at TEXT,
+            FOREIGN KEY(doctor_username) REFERENCES Doctors(Username),
+            FOREIGN KEY(patient_username) REFERENCES Patients(Username)
+        )
+        """
+    )
     salt_hex, hash_hex = hash_password(DEFAULT_LOGIN_PASSWORD)
     cursor.execute(
-        "INSERT OR IGNORE INTO Users VALUES(?, ?, ?)",
+        "INSERT OR IGNORE INTO Doctors(Username, PasswordSalt, PasswordHash) VALUES(?, ?, ?)",
         (DEFAULT_LOGIN_USER, salt_hex, hash_hex),
     )
     conn.commit()
@@ -802,15 +822,13 @@ def create_user_database(db_dir):
     return db_path
 
 
-def register_user(db_path, username, password) -> bool:
-    """Register a new user. The plaintext password is hashed immediately and
-    never stored. Returns False if the username is already taken."""
+def register_patient(db_path, username, password) -> bool:
     salt_hex, hash_hex = hash_password(password)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "INSERT INTO Users(Username, PasswordSalt, PasswordHash) VALUES(?, ?, ?)",
+            "INSERT INTO Patients(Username, PasswordSalt, PasswordHash) VALUES(?, ?, ?)",
             (username, salt_hex, hash_hex),
         )
         conn.commit()
@@ -821,13 +839,27 @@ def register_user(db_path, username, password) -> bool:
         conn.close()
 
 
-def verify_login(db_path, username, password) -> bool:
-    """Check a login attempt against the stored salted hash. The submitted
-    password is used only to recompute the hash for comparison -- it is
-    never written anywhere by this function."""
+def register_doctor(db_path, username, password) -> bool:
+    salt_hex, hash_hex = hash_password(password)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT PasswordSalt, PasswordHash FROM Users WHERE Username=?", (username,))
+    try:
+        cursor.execute(
+            "INSERT INTO Doctors(Username, PasswordSalt, PasswordHash) VALUES(?, ?, ?)",
+            (username, salt_hex, hash_hex),
+        )
+        conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        return False
+    finally:
+        conn.close()
+
+
+def verify_patient(db_path, username, password) -> bool:
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("SELECT PasswordSalt, PasswordHash FROM Patients WHERE Username=?", (username,))
     row = cursor.fetchone()
     conn.close()
     if row is None:
@@ -835,6 +867,73 @@ def verify_login(db_path, username, password) -> bool:
     salt_hex, stored_hash_hex = row
     _, computed_hash_hex = hash_password(password, bytes.fromhex(salt_hex))
     return computed_hash_hex == stored_hash_hex
+
+
+def verify_doctor(db_path, username, password) -> bool:
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("SELECT PasswordSalt, PasswordHash FROM Doctors WHERE Username=?", (username,))
+    row = cursor.fetchone()
+    conn.close()
+    if row is None:
+        return False
+    salt_hex, stored_hash_hex = row
+    _, computed_hash_hex = hash_password(password, bytes.fromhex(salt_hex))
+    return computed_hash_hex == stored_hash_hex
+
+
+def save_advice(db_path, doctor_username, patient_username, advice_text) -> int:
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO Advice(doctor_username, patient_username, advice_text, created_at) VALUES(?, ?, ?, ?)",
+        (doctor_username, patient_username, advice_text, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    conn.commit()
+    advice_id = cursor.lastrowid
+    conn.close()
+    return advice_id
+
+
+def get_advice_for_patient(db_path, patient_username):
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, doctor_username, advice_text, created_at FROM Advice WHERE patient_username=? ORDER BY created_at DESC",
+        (patient_username,)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return [{"id": r[0], "doctor": r[1], "advice": r[2], "created_at": r[3]} for r in rows]
+
+
+def get_ultrasound_records_for_patient(db_path, patient_name):
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT ID, DateTime, ImageHash, MSE, SNR, PSNR, SSIM, BER, NC, WatermarkStatus, ReportPath FROM ProjectRecords WHERE PatientName=? ORDER BY DateTime DESC",
+        (patient_name,)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            "id": r[0],
+            "datetime": r[1],
+            "hash": r[2],
+            "metrics": {"mse": r[3], "snr": r[4], "psnr": r[5], "ssim": r[6]},
+            "ber": r[7],
+            "nc": r[8],
+            "status": r[9],
+            "pdf": r[10]
+        }
+        for r in rows
+    ]
+
+
+def verify_login(db_path, username, password) -> bool:
+    """Check a login attempt against the stored salted hash in either Patients or Doctors table."""
+    return verify_patient(db_path, username, password) or verify_doctor(db_path, username, password)
 
 
 # ---------------------------------------------------------------------------
@@ -1150,5 +1249,5 @@ def run_pipeline(name: str, image_path: str, output_dir: str, password: str, det
         warnings.append(f"Database write failed: {exc}")
 
     result["execution_seconds"] = processing_time(start)
-    return resultgit add .
+    return result
     
